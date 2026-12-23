@@ -343,7 +343,16 @@ pub fn initWithOptions(
     // where the next turn's prefix match can actually reach it (see
     // ssmSnapshotBackoff), and the final forward covers the held-back
     // tail + the last token in the same weight sweep.
-    var final_start: usize = if (xfm.prefillsWholePrompt()) 0 else prompt_ids.len - 1;
+    // LAB: route streamed DSV41 through the evaluated host chunk loop so its
+    // module checkpoint hook sees the live state before the next forward.
+    const lab_host_chunks = blk: {
+        const dm = intree.dsv41(xfm) orelse break :blk false;
+        if (!dm.cfg.dsv41_exl3_bank) break :blk false;
+        const raw = std.c.getenv("LAB_DSV41_HOST_CHUNKS") orelse break :blk false;
+        break :blk std.mem.eql(u8, std.mem.span(raw), "1");
+    };
+    if (lab_host_chunks) log.info("LAB_HOST_CHUNKS prompt={d} offset={d} chunk={d} hook={}\n", .{ prompt_ids.len, ssm_cp_offset, PREFILL_CHUNK, options.write_through_hook != null });
+    var final_start: usize = if (xfm.prefillsWholePrompt() and !lab_host_chunks) 0 else prompt_ids.len - 1;
     // Chunked vision prefill (issue #197): placeholder rows consumed by
     // completed chunks, fed to ctx.vision_splice_offset per forward
     // (chunk loop AND final-span forward).
@@ -446,9 +455,15 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            const ordinary_end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            // Only the DSV41 exact module checkpoint path: keep coarse chunks and add one near-tip rung.
+            const end = if (lab_host_chunks and options.write_through_hook != null)
+                @import("prefill_chunk.zig").moduleNearTipEnd(pos, ordinary_end, loop_end, ssm_cp_offset)
+            else ordinary_end;
             if (has_vision) ctx.vision_splice_offset = vision_rows_consumed;
             const chunk_len: c_int = @intCast(end - pos);
+            if (lab_host_chunks and env.byName("LAB_DSV41_HOST_PREFILL_MAX") != null)
+                log.info("LAB_WIDTH_AB phase=forward pos={d} end={d} rows={d} cap={d}\n", .{ ssm_cp_offset + pos, ssm_cp_offset + end, chunk_len, PREFILL_CHUNK });
             const chunk_shape = [_]c_int{ 1, chunk_len };
             const chunk_input = mlx.mlx_array_new_data(@ptrCast(&ids_i32[pos]), &chunk_shape, 2, .int32);
             defer _ = mlx.mlx_array_free(chunk_input);
@@ -1009,7 +1024,7 @@ pub fn initWithOptions(
             .dspark_enabled = dspark_active,
             .dspark_stochastic = dspark_stochastic,
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
-            .dspark_pol = if (dspark_active) if (intree.dsv41(xfm)) |dm| .{ .calib = .{ .head = true }, .pin_rows = if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0 } else null else null,
+            .dspark_pol = if (dspark_active) if (intree.dsv41(xfm)) |dm| .{ .calib = .{ .head = true }, .pin_rows = if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) labExl3VerifyRows() else 0 } else null else null,
             .drafter = if (drafter_active) options.drafter else null,
             .drafter_block_size = options.drafter_block_size,
             .dflash = if (dflash_active) options.dflash else null,
@@ -1217,4 +1232,14 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var gen = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     try testing.expectEqual(xfm.suppress_mask_cjk.?.ctx, gen.sampling.suppress_mask.?.ctx);
+}
+
+// Isolated experimental switch: 0 adaptive, 1..6 fixed verification rows;
+// 7 = measured-cost adaptive 3/4-row policy; no value keeps stock.
+fn labExl3VerifyRows() u32 {
+    const value = std.c.getenv("LAB_EXL3_VERIFY_ROWS") orelse return std.math.maxInt(u32);
+    const rows = std.fmt.parseInt(u32, std.mem.span(value), 10) catch return std.math.maxInt(u32);
+    if (rows > 7) return std.math.maxInt(u32);
+    std.log.info("LAB_EXL3_VERIFY_ROWS={d}", .{rows});
+    return rows;
 }

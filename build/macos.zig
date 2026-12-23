@@ -271,7 +271,22 @@ pub fn addUnitTests(g: *const Graph) Tests {
     );
     const unit_tests = b.addTest(.{
         .root_module = g.test_mod,
-        .filters = if (test_filter) |f| &.{f} else &.{},
+        .filters = if (test_filter) |f| (if (std.mem.eql(u8, f, "1214-backport-suite")) &.{
+            "dsv41 index_nax",
+            "dsv41 index scores:",
+            "kernel contract dsv41",
+            "dsv41 engram:",
+            "adaptive tail checkpoint",
+            "DSV41_TINY",
+            "dsparkStep forwards stop ids",
+            "dspark plain-to-draft",
+            "dspark_group: greedy slot",
+            "dsv41: capAcceptedOnStop",
+            "Generator.next Phase 2 stop records",
+            "decode-end checkpoint: taken",
+            "commitModuleDecodeEnd: preserves",
+            "dsparkRound FULL-ACCEPT",
+        } else &.{f}) else &.{},
         .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
     });
 

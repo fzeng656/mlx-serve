@@ -133,7 +133,10 @@ fn enter(gen: *Generator, allocator: std.mem.Allocator) !Entry {
     if (specDecodeUnsupported(gen.sampling, gen.logprobs_n)) return error.SpecDecodeUnsupported;
     if (gen.has_pending_logits or gen.has_pending_token) switch (try gen.drainPipelineForSpec(allocator)) {
         .drained => |tok| return .{ .emitted = tok },
-        .stopped => return .done,
+        .stopped => {
+            dspark.recordDrainedStop(gen);
+            return .done;
+        },
         .already_clean, .stay_disabled => return error.PipelineHalfState,
     };
     if (try gen.checkStop()) return .done;
@@ -266,14 +269,14 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, mdl.vocab, mdl.s);
             defer _ = mlx.mlx_array_free(rows_l);
-            const v = try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k]);
+            const drawn = try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k]);
+            const v = dspark.stopPending(drawn, ch, gen.eos_token_ids);
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
-            var a: u32 = 0;
-            while (a + 1 < ch.len and @as(u32, @intCast(best[off + a])) == ch[a + 1]) a += 1;
-            accepted[k] = @min(a, caps[k]);
-            next[k] = @intCast(best[off + accepted[k]]);
+            const v = greedySlotVerdict(ch, best[off .. off + ch.len], caps[k], gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
         }
     }
     if (n_draw > 0) {
@@ -343,4 +346,20 @@ fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) 
 
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+/// Keep greedy acceptance and the EOS cap in one operation before the shared finishVerify.
+fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []const u32) dspark.Verdict {
+    var a: u32 = 0;
+    while (a < cap and a + 1 < ch.len and @as(u32, @intCast(best[a])) == ch[a + 1]) a += 1;
+    return dspark.stopPending(.{ .accepted = a, .next_token = @intCast(best[a]) }, ch, stops);
+}
+
+test "dspark_group: greedy slot stops on EOS, other slot retains its independent prefix" {
+    const t = std.testing;
+    const ch = [_]u32{ 5, 9, 2, 8 };
+    const picks = [_]i32{ 9, 2, 8, 4 };
+    try t.expectEqual(dspark.Verdict{ .accepted = 1, .next_token = 2 }, greedySlotVerdict(&ch, &picks, 3, &.{2}));
+    try t.expectEqual(dspark.Verdict{ .accepted = 3, .next_token = 4 }, greedySlotVerdict(&ch, &picks, 3, &.{42}));
+    try t.expectEqual(dspark.Verdict{ .accepted = 0, .next_token = 9 }, greedySlotVerdict(&ch, &picks, 0, &.{2}));
 }

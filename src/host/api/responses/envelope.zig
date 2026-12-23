@@ -549,12 +549,24 @@ pub fn emitResponsesMessageStart(
     output_index: u32,
     item_id: []const u8,
 ) !void {
+    try emitResponsesMessageStartWithPhase(allocator, stream, seq, output_index, item_id, false);
+}
+
+fn emitResponsesMessageStartWithPhase(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq: *u64,
+    output_index: u32,
+    item_id: []const u8,
+    commentary: bool,
+) !void {
+    const phase: []const u8 = if (commentary) ",\"phase\":\"commentary\"" else "";
     const esc_id = try jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
     {
         const item_added = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"in_progress","content":[]}}}}
-        , .{ output_index, esc_id });
+            \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"in_progress"{s},"content":[]}}}}
+        , .{ output_index, esc_id, phase });
         defer allocator.free(item_added);
         try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
     }
@@ -597,6 +609,19 @@ pub fn emitResponsesMessageEnd(
     item_id: []const u8,
     full_text: []const u8,
 ) !void {
+    try emitResponsesMessageEndWithPhase(allocator, stream, seq, output_index, item_id, full_text, false);
+}
+
+fn emitResponsesMessageEndWithPhase(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq: *u64,
+    output_index: u32,
+    item_id: []const u8,
+    full_text: []const u8,
+    commentary: bool,
+) !void {
+    const phase: []const u8 = if (commentary) ",\"phase\":\"commentary\"" else "";
     const esc_id = try jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
     const esc_text = try jsonEscape(allocator, full_text);
@@ -617,8 +642,8 @@ pub fn emitResponsesMessageEnd(
     }
     {
         const item_done = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.output_item.done","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"completed","content":[{{"type":"output_text","text":{s},"annotations":[]}}]}}}}
-        , .{ output_index, esc_id, esc_text });
+            \\{{"type":"response.output_item.done","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"completed"{s},"content":[{{"type":"output_text","text":{s},"annotations":[]}}]}}}}
+        , .{ output_index, esc_id, phase, esc_text });
         defer allocator.free(item_done);
         try sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
     }
@@ -637,6 +662,20 @@ pub fn emitResponsesMessageEvents(
     try emitResponsesMessageStart(allocator, stream, seq, output_index, item_id);
     try emitResponsesMessageDelta(allocator, stream, seq, output_index, item_id, text);
     try emitResponsesMessageEnd(allocator, stream, seq, output_index, item_id, text);
+}
+
+/// Send a complete commentary item before the corresponding function call.
+pub fn emitResponsesCommentaryEvents(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq: *u64,
+    output_index: u32,
+    item_id: []const u8,
+    text: []const u8,
+) !void {
+    try emitResponsesMessageStartWithPhase(allocator, stream, seq, output_index, item_id, true);
+    try emitResponsesMessageDelta(allocator, stream, seq, output_index, item_id, text);
+    try emitResponsesMessageEndWithPhase(allocator, stream, seq, output_index, item_id, text, true);
 }
 
 /// Persist a finished response to the in-memory store. The stored history is

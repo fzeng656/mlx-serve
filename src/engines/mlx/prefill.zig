@@ -56,6 +56,59 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
     slot.moe_seq_offset = n;
 }
 
+// LAB: capture a completed, evaluated text prefill chunk as an exact module rung.
+fn labModuleCheckpointArmed(slot: *Slot) bool {
+    const raw = std.c.getenv("LAB_DSV41_MULTI_CHECKPOINT") orelse return false;
+    if (!std.mem.eql(u8, std.mem.span(raw), "1")) return false;
+    const hc = slot.prefix_cache orelse return false;
+    const xfm = slot.model.transformer orelse return false;
+    // Module checkpoints are exact snapshots; commitModule also handles the module SSD tier.
+    const armed = hc.ram_enabled and hc.max_entries > 0 and
+        !slot.skip_prefix_cache and slot.media.len == 0 and slot.vision_embeddings == null and
+        slot.cache_variant == 0 and prefix_cache_mod.ModuleBinding.init(xfm) != null;
+    log.info("LAB_MULTI_CHECKPOINT gate={} ram={} entries={d} disk={} skip={} media={d} vision={} variant={d} binding={}\n", .{ armed, hc.ram_enabled, hc.max_entries, hc.disk != null, slot.skip_prefix_cache, slot.media.len, slot.vision_embeddings != null, slot.cache_variant, prefix_cache_mod.ModuleBinding.init(xfm) != null });
+    return armed;
+}
+
+fn labModuleCheckpointCb(opaque_ctx: *anyopaque, pos: usize, _: []const transformer_mod.SSMCheckpoint) void {
+    const ic: *InterleaveCtx = @ptrCast(@alignCast(opaque_ctx));
+    const slot = ic.slot;
+    log.info("LAB_MULTI_CHECKPOINT callback pos={d} cached={d} prompt={d} latch={}\n", .{ pos, slot.cached_tokens, slot.full_prompt.len, mlx.errorPending() });
+    if (pos < 4096 or pos <= slot.cached_tokens or pos >= slot.full_prompt.len -| 1 or mlx.errorPending()) return;
+    const hc = slot.prefix_cache orelse return;
+    const xfm = slot.model.transformer orelse return;
+    const binding = prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant) orelse return;
+    const id = plugin_settle.slotId(xfm.plugin orelse return, &slot.ctx);
+    // snapshot() consumes the armed capture; begin_prompt at the current live position
+    // rearms the original final prompt boundary without resetting its state.
+    const snap = plugin_driver.auxSnapshot(xfm, id);
+    const rearm = plugin_driver.auxBeginPrompt(xfm, id, slot.full_prompt, slot.vision_embeddings, pos, true);
+    if (!rearm.isOk()) {
+        if (snap != null) plugin_driver.auxFree(xfm, snap);
+        log.warn("LAB_MULTI_CHECKPOINT rearm failed at {d}: {s}\n", .{ pos, rearm.why.slice() });
+        return;
+    }
+    if (snap == null) {
+        log.info("LAB_MULTI_CHECKPOINT no snapshot at {d}\n", .{pos});
+        return;
+    }
+    var info: plugin_abi.AuxSnapshotInfo = .{};
+    if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
+        info.n != pos or info.ids.len != pos or
+        !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..pos]) or mlx.errorPending())
+    {
+        plugin_driver.auxFree(xfm, snap);
+        log.warn("LAB_MULTI_CHECKPOINT identity mismatch at {d}\n", .{pos});
+        return;
+    }
+    const st = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key) catch |err| {
+        log.warn("LAB_MULTI_CHECKPOINT commit at {d} failed: {s}\n", .{ pos, @errorName(err) });
+        return;
+    };
+    log.info("LAB_MULTI_CHECKPOINT position={d} status={s}\n", .{ pos, @tagName(st) });
+    publishHotCacheResidency(ic.sch);
+}
+
 fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
     var selected = modulePromptMatch(slot, binding, true);
@@ -616,7 +669,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_progress = if (observe) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (observe) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
-            .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
+            .write_through_hook = if (labModuleCheckpointArmed(slot))
+                .{ .ctx = &interleave_ctx, .call = labModuleCheckpointCb }
+            else if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
                 null,

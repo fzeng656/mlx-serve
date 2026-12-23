@@ -1,5 +1,6 @@
 //! Stop tokens and the stall clock.
 const std = @import("std");
+const log = @import("../util/log.zig");
 
 
 pub fn isEosId(id: u32, eos: []const u32) bool {
@@ -9,13 +10,20 @@ pub fn isEosId(id: u32, eos: []const u32) bool {
 
 /// Token-only stop conditions of `checkStop`; `consecutive_pad` is carried state reset by any real token.
 pub fn tokenStops(next_token_id: u32, eos_token_ids: []const u32, consecutive_pad: *u32) bool {
-    if (isEosId(next_token_id, eos_token_ids)) return true;
+    if (isEosId(next_token_id, eos_token_ids)) {
+        log.info("[agent-stop-token] cause=eos token_id={d}\n", .{next_token_id});
+        return true;
+    }
     if (next_token_id != 0) {
         consecutive_pad.* = 0;
         return false;
     }
     consecutive_pad.* += 1;
-    return consecutive_pad.* >= 3;
+    if (consecutive_pad.* >= 3) {
+        log.info("[agent-stop-token] cause=terminal_pad token_id={d} pad_run={d}\n", .{ next_token_id, consecutive_pad.* });
+        return true;
+    }
+    return false;
 }
 
 /// Stall clock for the request timeout: the deadline measures time since the

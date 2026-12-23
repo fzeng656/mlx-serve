@@ -48,6 +48,7 @@ pub const table = abi.ModelTable{
 
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
+var capture_seq = std.atomic.Value(u64).init(0);
 
 /// A KV source grows its compressed rows; a compressed layer that is not one reads the last source at or above it;
 /// a ratio-0 layer keeps its window. All of it lives in the module's state, never in the engine's cache.
@@ -96,6 +97,8 @@ pub const Model = struct {
     /// The bank holds fewer slot rows than experts, so it reads from the SSD and plans its rows into the headroom the
     /// prefix cache would also spend.
     bank_streams: bool = false,
+    // LAB: only the outside EXL3 bank may opt in, with a separate reserve.
+    stream_aux_cache: bool = false,
     /// The slot whose state is `mdl.dec_state` (0: none claimed it yet, a resumed state or the module's own); every
     /// other live slot's waits in `parked`. Excluded configurations keep the last finished state in `idle`.
     owner: u32 = 0,
@@ -103,6 +106,8 @@ pub const Model = struct {
     idle: ?Kept = null,
     /// The last id a snapshot was given for the other tensor ranks (`Snap.tp_id`).
     tp_snaps: u64 = 0,
+    decode_capture_left: usize = 0,
+    decode_capture_step: usize = 0,
 };
 
 /// A state off the module, with its identity (`Dsv41Model.state_gen`).
@@ -300,9 +305,12 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     if (m.mdl.dspark) |*w| try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
     m.bank = null;
     m.bank_streams = false;
+    m.stream_aux_cache = false;
     m.owner = 0;
     m.parked = .empty;
     m.idle = null;
+    m.decode_capture_left = 0;
+    m.decode_capture_step = 0;
     if (c.dsv41_streamed) {
         const dir = ctx.model_dir.slice();
         if (c.dsv41_exl3_bank) try openBank(m, quant, ctxSetting(ctx.settings_json.slice()), ctx.wired_margin_bytes, start) else try openPackBank(m, dir, ctxSetting(ctx.settings_json.slice()), ctx.settings_json.slice());
@@ -340,12 +348,23 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_marg
             return .{ .prompt = b.prompt, .decode = b.decode };
         }
     };
-    const by: B = .{ .c = c, .margin = wired_margin, .start = start };
+    // LAB: reserve 8 GiB on top of the operator's wired margin for auxiliary snapshots,
+    // import/export transients and the hot cache. Default behavior is unchanged.
+    const stream_aux = if (env.span(.MLX_SERVE_DSV41_STREAM_AUX_CACHE)) |v| std.mem.eql(u8, v, "1") else false;
+    const reserve_gib: u64 = if (env.span(.MLX_SERVE_DSV41_STREAM_AUX_RESERVE_GIB)) |v| blk: {
+        const n = try std.fmt.parseInt(u64, v, 10);
+        if (n < 4 or n > 16) return error.InvalidStreamAuxReserve;
+        break :blk n;
+    } else 8;
+    const aux_reserve: u64 = if (stream_aux) reserve_gib * (1 << 30) else 0;
+    const by: B = .{ .c = c, .margin = wired_margin + aux_reserve, .start = start };
+    if (stream_aux) std.log.info("deepseek_v41 LAB: stream aux cache enabled, separate reserve {d} MiB", .{aux_reserve >> 20});
     const o = try outside_model.openBank(q, geo, .{ .rungs = .{ .ctx = &by, .at = &B.at, .ctx_size = ctx_size, .rungs = &bill_mod.stream_context_rungs, .min_rows = bill_mod.stream_min_rows, .fallback = bill_mod.stream_context } }, m.s);
     std.log.info("deepseek_v41: streamed experts, {s} for a {d}-token context", .{ o.bank.b.about.slice(), o.context });
     m.bank = .{ .outside = o.bank };
     m.bank_context = o.context;
     m.bank_streams = bankStreams(o.rows.prompt, o.rows.decode, m.cfg.num_experts);
+    m.stream_aux_cache = stream_aux;
     mdl.streamed = o.bank.routed();
 }
 
@@ -523,6 +542,24 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, all: bool, rows: ?dsv41.Vis
             break :blk2 mlx.mlx_array_new_data(&id, &[_]c_int{ 1, 1 }, 2, .int32);
         };
         defer _ = mlx.mlx_array_free(tok);
+        if (m.decode_capture_left > 0) if (std.c.getenv("MLX_SERVE_DSV41_CAPTURE_DECODE_DIR")) |dir_z| {
+            var tr = dsv41.Trace.init(gpa);
+            defer tr.deinit();
+            mdl.trace = &tr;
+            const cap_out = dsv41.extendResumableGpu(mdl, gpa, tok) catch |e| {
+                mdl.trace = null;
+                return e;
+            };
+            mdl.trace = null;
+            errdefer _ = mlx.mlx_array_free(cap_out);
+            const seq = capture_seq.fetchAdd(1, .monotonic);
+            const step = m.decode_capture_step;
+            try tr.dumpLucidLastRows(std.mem.span(dir_z), seq, pos, mdl.n_layers, mdl.cfg.hidden_size);
+            m.decode_capture_left -= 1;
+            m.decode_capture_step += 1;
+            std.log.info("[dsv41-decode-capture] seq={d} step={d} pos={d} left={d}", .{ seq, step, pos, m.decode_capture_left });
+            break :blk cap_out;
+        };
         break :blk try dsv41.extendResumableGpu(mdl, gpa, tok);
     } else try runPrompt(m, ids, pos, rows);
     defer _ = mlx.mlx_array_free(logits);
@@ -538,7 +575,7 @@ fn callRows(m: *const Model, n: usize) usize {
     if (comptime !streamed.built) return n;
     const b = m.bank orelse return n;
     return switch (b) {
-        .outside => bill_mod.stream_call_rows,
+        .outside => bill_mod.streamCallRows(),
         .pack => streamed.max_call_ids / m.cfg.num_experts_per_tok,
     };
 }
@@ -546,12 +583,39 @@ fn callRows(m: *const Model, n: usize) usize {
 /// A prompt from `pos` (0: a new request), in calls of at most `callRows`.
 fn runPrompt(m: *Model, ids: []const u32, pos: usize, rows: ?dsv41.VisionRows) !mlx.mlx_array {
     const mdl = m.mdl;
-    if (pos == 0) try dsv41.reset(mdl, gpa);
+    if (pos == 0) {
+        try dsv41.reset(mdl, gpa);
+        if (std.c.getenv("MLX_SERVE_DSV41_CAPTURE_DECODE_DIR") != null) {
+            m.decode_capture_left = if (std.c.getenv("MLX_SERVE_DSV41_CAPTURE_DECODE_TOKENS")) |v|
+                std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8
+            else
+                8;
+            m.decode_capture_step = 0;
+        }
+    }
     const call = callRows(m, ids.len);
+    const capture_dir_z = std.c.getenv("MLX_SERVE_DSV41_CAPTURE_DIR");
+    const capture_whole = capture_dir_z != null and pos == 0 and ids.len > 1 and ids.len <= call;
     var vr = rows;
     var at: usize = 0;
     while (true) {
         const piece = ids[at..][0..@min(call, ids.len - at)];
+        if (capture_whole and at == 0) {
+            var tr = dsv41.Trace.init(gpa);
+            defer tr.deinit();
+            mdl.trace = &tr;
+            const out = dsv41.extendResumable(mdl, gpa, piece, vr) catch |e| {
+                mdl.trace = null;
+                return e;
+            };
+            mdl.trace = null;
+            errdefer _ = mlx.mlx_array_free(out);
+            const seq = capture_seq.fetchAdd(1, .monotonic);
+            const capture_dir = std.mem.span(capture_dir_z.?);
+            try tr.dumpLucidLastRows(capture_dir, seq, piece.len, mdl.n_layers, mdl.cfg.hidden_size);
+            std.log.info("[dsv41-capture] seq={d} prompt_tokens={d} ({d} points x {d})", .{ seq, piece.len, mdl.n_layers * 2, mdl.cfg.hidden_size });
+            return out;
+        }
         const out = try dsv41.extendResumable(mdl, gpa, piece, vr);
         at += piece.len;
         if (at == ids.len) return out;
@@ -610,7 +674,7 @@ const aux_hooks = abi.AuxHooks{
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
     const m: *Model = @ptrCast(@alignCast(mp));
-    return m.mdl.pair == null and !m.bank_streams;
+    return m.mdl.pair == null and (!m.bank_streams or m.stream_aux_cache);
 }
 
 pub fn bankStreams(prompt_rows: u64, decode_rows: u64, experts: u64) bool {
@@ -717,6 +781,8 @@ fn auxSlice(mp: *anyopaque, handle: abi.Handle, len: u64, out: *abi.Handle) call
     const m: *Model = @ptrCast(@alignCast(mp));
     out.* = null;
     const sn = snapOf(handle) orelse return Verdict.refuse(.unsupported, "deepseek_v41: no snapshot to slice");
+    // LAB exact-only: the bounded SWA replay of a partial snapshot is approximate.
+    if (m.bank_streams and len < sn.n) return Verdict.refuse(.unsupported, "deepseek_v41: streamed exact cache refuses approximate slice");
     const owned = gpa.create(dsv41.Snap) catch |e| return Verdict.named(.failed, @errorName(e));
     owned.* = (dsv41.sliceSnap(m.mdl, gpa, sn, len) catch |e| {
         gpa.destroy(owned);

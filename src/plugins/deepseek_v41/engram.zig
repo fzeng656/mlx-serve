@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const crt = @import("../../sdk/util/crt.zig");
+const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Config = @import("config.zig").Config;
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -563,10 +564,10 @@ pub const Table = struct {
         return .{ .w = w, .s = sc, .b = bi };
     }
 
-    /// The direct Engram reads: `ids` (sorted, distinct) read past the cache on up to `PAR_THREADS_DIRECT` threads,
+    /// The direct Engram reads: `ids` (sorted, distinct) read past the cache on up to the configured direct-worker cap,
     /// each a contiguous run of them: a row's codes through the blocks that hold them, its scales (and biases) from the
     /// block the run read last when it holds them, so neighbouring rows' scales cost one read. Rows in `ids`'s order.
-    /// `cap`: the threads the read may run on (at most `GRID_THREADS`).
+    /// `cap`: the threads the read may run on (at most `MAX_DIRECT_THREADS`).
     fn readSorted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cap: usize) !Raw {
         const n = ids.len;
         const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
@@ -598,7 +599,7 @@ pub const Table = struct {
                         continue;
                     }
                     if (row >= tb.rows or
-                        !edir.readRow(tb.fd, r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
+                        !edir.readRow(tb.wfd(), r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
                         !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride) or
                         (tb.mode == .affine and !bb.read(tb.fd, r.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride)))
                     {
@@ -609,8 +610,8 @@ pub const Table = struct {
             }
         };
         var runs: Runs = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
-        const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @min(cap, @as(usize, GRID_THREADS)));
-        var threads: [GRID_THREADS]?std.Thread = @splat(null);
+        const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @min(cap, MAX_DIRECT_THREADS));
+        var threads: [MAX_DIRECT_THREADS]?std.Thread = @splat(null);
         for (threads[1..parts], 1..) |*slot, k| slot.* = std.Thread.spawn(.{}, Runs.go, .{ &runs, k * n / parts, (k + 1) * n / parts }) catch null;
         runs.go(0, n / parts);
         for (threads[1..parts], 1..) |th, k| {
@@ -635,10 +636,10 @@ pub const Table = struct {
             return .{ .w = w, .s = sc, .b = bi };
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
-        // A direct read waits on the drive, not on a page fault: twice the threads.
-        const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @as(usize, if (self.direct) PAR_THREADS_DIRECT else PAR_THREADS));
+        // A direct read takes the configured direct worker cap, a page-cache one `PAR_THREADS`.
+        const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @as(usize, if (self.direct) directThreads(false) else PAR_THREADS));
         if (parts > 1) {
-            var threads: [PAR_THREADS_DIRECT]?std.Thread = @splat(null);
+            var threads: [@max(PAR_THREADS, MAX_DIRECT_THREADS)]?std.Thread = @splat(null);
             for (threads[1..parts], 1..) |*t, k| t.* = std.Thread.spawn(.{}, Job.runVoid, .{ &job, k, parts }) catch null;
             var failed = !job.run(0, parts);
             for (threads[1..parts], 1..) |t, k| {
@@ -779,7 +780,6 @@ pub const Table = struct {
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
         /// mapping would serialize.
         fn run(self: *Job, first: usize, stride: usize) bool {
-
             const t = self.t;
             const rec = t.records();
             var i = first;
@@ -898,7 +898,7 @@ pub const Prefetch = struct {
     fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
-        if (g.len >= grid_rows and self.tables[layer].direct) {
+        if (readsWhole(g.len, self.tables[layer])) {
             self.readGridTable(g, self.tables[layer], layer, n_spans);
             return true;
         }
@@ -909,6 +909,13 @@ pub const Prefetch = struct {
             item.state.store(if (item.raw != null) done else failed, .release);
         }
         return true;
+    }
+
+    /// Whether a grid of `len` tokens reads `table` whole, its distinct rows once: past the page cache (a streamed
+    /// bank's table, or a resident pack's codes while RAM is tight) a row recurring across spans would be read again
+    /// from the drive.
+    fn readsWhole(len: usize, table: *const Table) bool {
+        return len >= grid_rows and (table.direct or table.past_cache.load(.acquire));
     }
 
     /// The direct Engram reads: table `layer`'s rows of the whole grid: its ids sorted and made distinct, read once
@@ -931,8 +938,8 @@ pub const Prefetch = struct {
                 nu += 1;
             }
         }
-        // the table on up to `GRID_THREADS` threads.
-        const u = table.readSorted(self.gpa, uniq[0..nu], GRID_THREADS) catch return failTable(g, layer, n_spans);
+        // the table on up to the configured number of threads.
+        const u = table.readSorted(self.gpa, uniq[0..nu], directThreads(true)) catch return failTable(g, layer, n_spans);
         defer u.deinit(self.gpa);
         for (0..n_spans) |k| {
             const lo = k * self.span;
@@ -1022,16 +1029,32 @@ extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?
 const PAR_ROWS_PER_THREAD = 16;
 const PAR_THREADS = 32;
 
-/// The direct Engram reads: a prompt span's read threads when the reads go past the cache.
-const PAR_THREADS_DIRECT = 64;
-/// a prompt grid's table read's threads (the stock: 64), a deeper queue for the drive (a machine
-/// parameter, not the cell's). The table's distinct rows, about 155K on a cold 16K card at about 4 KB each, one direct
-/// pread a row; the first Engram layer otherwise waits on table 0 with the GPU idle. Exact: the same rows into the same
-/// buffers; only how many threads read them.
-const GRID_THREADS = 128;
-comptime {
-    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below the stock 64");
+/// 20 workers as upstream #1658; opt back to 64/128 for controlled A/B on this SSD.
+const MAX_DIRECT_THREADS: usize = 128;
+const DEFAULT_DIRECT_THREADS: usize = 20;
+
+fn directThreads(whole_grid: bool) usize {
+    return directThreadBudget(env.int(.MLX_SERVE_DSV41_ENGRAM_DIRECT_THREADS, usize, DEFAULT_DIRECT_THREADS), whole_grid);
 }
+
+/// Explicit 0 is the A/B control: grid 128 and span 64 as in the previous production source.
+fn directThreadBudget(n: usize, whole_grid: bool) usize {
+    if (n == 0) return if (whole_grid) 128 else 64;
+    return sanitizeDirectThreads(n);
+}
+
+fn sanitizeDirectThreads(n: usize) usize {
+    return if (n >= 1 and n <= MAX_DIRECT_THREADS) n else DEFAULT_DIRECT_THREADS;
+}
+
+test "dsv41 engram: direct worker count is bounded with a 20 thread default" {
+    try testing.expectEqual(@as(usize, 20), sanitizeDirectThreads(0));
+    try testing.expectEqual(@as(usize, 1), sanitizeDirectThreads(1));
+    try testing.expectEqual(@as(usize, 64), sanitizeDirectThreads(64));
+    try testing.expectEqual(@as(usize, 128), sanitizeDirectThreads(128));
+    try testing.expectEqual(@as(usize, 20), sanitizeDirectThreads(129));
+}
+
 /// The direct Engram reads: a grid of at least this many tokens (a prompt's) reads each table whole.
 const grid_rows = 1024;
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
@@ -1235,7 +1258,7 @@ fn writeDs4Fixture(io: std.Io, dir: std.Io.Dir) !void {
     try b.appendSlice(a, "GGUF" ++ std.mem.toBytes(@as(u32, 3)) ++ std.mem.toBytes(@as(u64, 2)) ++ std.mem.toBytes(@as(u64, 0)));
     const tensors = [_]struct { []const u8, []const u64, u32, u64 }{
         .{ "x", &.{8}, 0, 0 },
-        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @intFromEnum(ds41_gguf.engram_row_type), 32 },
+        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @backingInt(ds41_gguf.engram_row_type), 32 },
     };
     for (tensors) |t| {
         try b.appendSlice(a, &std.mem.toBytes(@as(u64, t[0].len)));
@@ -1487,6 +1510,39 @@ test "dsv41 engram: a prompt grid read whole past the cache (a streamed bank's t
     }
 }
 
+test "dsv41 engram: a resident table read past the cache reads a prompt grid whole, and hands each span the span read's rows" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var plain = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer plain.close();
+    var past = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer past.close();
+    past.openCodes();
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &past));
+    past.pastCache(true);
+    try testing.expect(Prefetch.readsWhole(grid_rows, &past) and !Prefetch.readsWhole(grid_rows - 1, &past));
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &plain));
+    const ids = try testing.allocator.alloc(u32, grid_rows * 2);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 5 + 1) % 4);
+    var pfs: [2]*Prefetch = undefined;
+    for (&pfs, [_]*const Table{ &plain, &past }) |*pf, t| pf.* = try Prefetch.start(testing.allocator, &.{t}, &.{.{ .at = 0, .len = grid_rows, .ids = ids }}, 2, 256);
+    defer for (pfs) |pf| pf.finish();
+    for (0..grid_rows / 256) |k| {
+        const a = try pfs[0].take(0, 0, k);
+        defer a.deinit(testing.allocator);
+        const b = try pfs[1].take(0, 0, k);
+        defer b.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, a.w, b.w);
+        try testing.expectEqualSlices(u8, a.s, b.s);
+    }
+}
+
 test "dsv41 engram: a pack with no token map (oMLX's) gets V4.1's own tokenizer's" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1522,4 +1578,14 @@ test "dsv41 engram: an affine table bills the shard bytes it occupies, a repack 
     var r = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
     defer r.close();
     try testing.expectEqual(@as(u64, 0), r.shardBytes());
+}
+
+test "dsv41 engram: explicit legacy mode preserves grid 128 and span 64" {
+    try testing.expectEqual(@as(usize, 128), directThreadBudget(0, true));
+    try testing.expectEqual(@as(usize, 64), directThreadBudget(0, false));
+    try testing.expectEqual(@as(usize, 20), directThreadBudget(DEFAULT_DIRECT_THREADS, true));
+    try testing.expectEqual(@as(usize, 20), directThreadBudget(DEFAULT_DIRECT_THREADS, false));
+    try testing.expectEqual(@as(usize, 32), directThreadBudget(32, true));
+    try testing.expectEqual(@as(usize, 32), directThreadBudget(32, false));
+    try testing.expectEqual(@as(usize, 20), directThreadBudget(129, true));
 }

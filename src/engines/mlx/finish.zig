@@ -185,6 +185,14 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     if (latched) |name| {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
+    if (!slot.warm) {
+        if (slot.legacy_gen) |*g| {
+            const ids = g.generated_ids.items;
+            const tail = ids[ids.len -| 16 ..];
+            const eos_match = @import("../../sdk/request/stops.zig").isEosId(g.next_token_id, slot.eos_token_ids);
+            log.info("[agent-stop-engine] reason={s} detail={s} prompt={d} emitted={d} realized={d} next_id={d} next_is_eos={} pad_run={d} eos_ids={any} tail_ids={any} dspark={} mlx_error={s}\n", .{ reason, slot.finish_details orelse "none", slot.prompt_tokens, slot.completion_tokens, ids.len, g.next_token_id, eos_match, g.consecutive_pad, slot.eos_token_ids, tail, g.dspark_enabled, latched orelse "none" });
+        }
+    }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
     commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);

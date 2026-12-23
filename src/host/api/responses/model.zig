@@ -469,13 +469,25 @@ pub fn appendOutputTextMessage(
     item_id: []const u8,
     text: []const u8,
 ) !void {
+    try appendOutputTextMessageWithPhase(allocator, buf, item_id, text, false);
+}
+
+pub fn appendOutputTextMessageWithPhase(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    item_id: []const u8,
+    text: []const u8,
+    commentary: bool,
+) !void {
     const esc_id = try jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
     const esc_text = try jsonEscape(allocator, text);
     defer allocator.free(esc_text);
     try buf.appendSlice(allocator, "{\"type\":\"message\",\"id\":");
     try buf.appendSlice(allocator, esc_id);
-    try buf.appendSlice(allocator, ",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":");
+    try buf.appendSlice(allocator, ",\"role\":\"assistant\",\"status\":\"completed\"");
+    if (commentary) try buf.appendSlice(allocator, ",\"phase\":\"commentary\"");
+    try buf.appendSlice(allocator, ",\"content\":[{\"type\":\"output_text\",\"text\":");
     try buf.appendSlice(allocator, esc_text);
     try buf.appendSlice(allocator, ",\"annotations\":[]}]}");
 }

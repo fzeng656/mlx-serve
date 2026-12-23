@@ -1299,3 +1299,25 @@ test "reservedPrefillTokens: a reserving model reserves its whole request to the
     toy.model_type = "toy_hybrid";
     try t.expectEqual(@as(u64, 33_591 + 512), reservedPrefillTokens(&toy, 33_591, 11_198, 512));
 }
+
+/// Preserve the normal chunk cadence, adding at most one evaluated checkpoint 1024 tokens
+/// before the final prompt boundary. No extra split on short resumed tails. Absolute
+/// position must satisfy the module snapshot minimum (4096).
+pub fn moduleNearTipEnd(pos: usize, ordinary_end: usize, loop_end: usize, offset: usize) usize {
+    const backoff: usize = 1024;
+    if (loop_end < 2 * backoff) return ordinary_end;
+    const target = loop_end - backoff;
+    if (offset + target < 4096 or target <= pos or target >= ordinary_end) return ordinary_end;
+    return target;
+}
+
+test "adaptive tail checkpoint: one near-tip rung, coarse chunks unchanged, short resume unchanged" {
+    try testing.expectEqual(@as(usize, 8192), moduleNearTipEnd(0, 8192, 32037, 0));
+    try testing.expectEqual(@as(usize, 24576), moduleNearTipEnd(16384, 24576, 32037, 0));
+    try testing.expectEqual(@as(usize, 31013), moduleNearTipEnd(24576, 32037, 32037, 0));
+    try testing.expectEqual(@as(usize, 32037), moduleNearTipEnd(31013, 32037, 32037, 0));
+    try testing.expectEqual(@as(usize, 1000), moduleNearTipEnd(0, 1000, 1000, 31000));
+    try testing.expectEqual(@as(usize, 4095), moduleNearTipEnd(0, 4095, 4095, 0));
+    try testing.expectEqual(@as(usize, 3000), moduleNearTipEnd(1976, 3000, 3000, 30000));
+    try testing.expectEqual(@as(usize, 1976), moduleNearTipEnd(0, 3000, 3000, 30000));
+}

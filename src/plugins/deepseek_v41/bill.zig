@@ -27,6 +27,16 @@ pub const stream_context_rungs = [_]u64{ 262144, 131072, 65536, 32768 };
 pub const stream_min_rows: u32 = 16;
 /// The rows of one streamed prompt call: each layer's routed experts are read once a call.
 pub const stream_call_rows: usize = 16384;
+/// Laboratory cap, applied to both the memory bill and actual outside-bank calls.
+pub fn streamCallRows() usize {
+    const raw = std.c.getenv("LAB_DSV41_STREAM_CALL_ROWS") orelse return stream_call_rows;
+    const rows = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return stream_call_rows;
+    return switch (rows) {
+        512, 1024, 2048, 4096, 8192, 16384, 24576, 32768 => rows,
+        else => stream_call_rows,
+    };
+}
+
 /// Positions a request generates past its prompt (the decode phase's state).
 pub const stream_generation: u64 = 8192;
 /// What the box keeps unplanned beside the host's wired-limit margin: the stop under the ceiling, and the host side
@@ -56,10 +66,13 @@ pub fn inUseAt(now: outside_model.Reading, start: outside_model.Reading, device_
 /// state at `context + stream_generation`).
 pub fn streamBudget(config: *const cfg_mod.Config, context: u64, wired_margin: u64, in_use: u64) struct { prompt: u64, decode: u64 } {
     const box = @as(u64, mlx.maxRecommendedWorkingSet()) -| wired_margin -| stream_host_bytes -| engramStore(config) -| in_use;
-    return .{
-        .prompt = box -| prefillAt(config, context, stream_call_rows),
-        .decode = box -| prefillAt(config, context + stream_generation, 1),
-    };
+    const rows = streamCallRows();
+    const prompt_bill = prefillAt(config, context, rows);
+    const decode_bill = prefillAt(config, context + stream_generation, 1);
+    if (std.c.getenv("LAB_DSV41_STREAM_CALL_ROWS") != null)
+        std.log.info("LAB_PREFILL_BILL rows={d} box={d} prompt_work={d} decode_work={d} in_use={d} margin={d}", .{ rows, box, prompt_bill, decode_bill, in_use, wired_margin });
+    return .{ .prompt = box -| prompt_bill, .decode = box -| decode_bill };
+
 }
 
 /// The table's `bill`: only the KV sources' compressed latents and index keys grow per token (bf16); the windows

@@ -1,0 +1,410 @@
+diff --git a/plugins/turboexl3_ds41/src/streamed/exl3_source.zig b/plugins/turboexl3_ds41/src/streamed/exl3_source.zig
+index afc06cf..5a5aea8 100644
+--- a/plugins/turboexl3_ds41/src/streamed/exl3_source.zig
++++ b/plugins/turboexl3_ds41/src/streamed/exl3_source.zig
+@@ -79,16 +79,27 @@ pub const Bill = struct {
+     }
+ };
+ 
+-const wide_depth: u8 = 5;
++const default_wide_depth: u8 = 5;
++fn wideDepth() u8 {
++    const raw = std.c.getenv("TURBOEXL3_DS41_LAB_WIDE_DEPTH") orelse return default_wide_depth;
++    const depth = std.fmt.parseInt(u8, std.mem.span(raw), 10) catch return default_wide_depth;
++    return if (depth >= 1 and depth <= default_wide_depth) depth else default_wide_depth;
++}
+ /// The decode's lookahead (k 8, every row's plain top-K, idle rule 0): the stream sized for the selector's widest
+ /// budget, each layer call reading `la_wide.base_budget` records ahead and a credit of `la_wide.per_round` records a round
+ /// past it (la_wide.zig).
+ const la_wide = @import("mlx_serve").streamed.expert.la_wide;
+ fn lookahead() expert_stream.Lookahead {
++    // LAB: bounded speculative read-ahead. Keep event-gated demand reads enabled.
++    if (std.c.getenv("TURBOEXL3_DS41_LAB_LA2")) |v| {
++        if (std.mem.eql(u8, std.mem.span(v), "1")) {
++            return .{ .k = 8, .tau = std.math.inf(f32), .budget = 2, .base = 2, .wide = 0, .idle_busy = 0 };
++        }
++    }
+     return .{ .k = 8, .tau = std.math.inf(f32), .budget = sdk_ext.expert.lookahead.max_budget, .base = la_wide.base_budget, .wide = la_wide.per_round, .idle_busy = 0 };
+ }
+ const event_watchdog_ms = 2000;
+-const wide: xp.Wide = .{ .seed = true, .hot_first = true, .depth = wide_depth, .defer_base = true, .read_ahead = true, .base_at_seed = true, .seed_aligned = true };
++fn wideOptions() xp.Wide { return .{ .seed = true, .hot_first = true, .depth = wideDepth(), .defer_base = true, .read_ahead = true, .base_at_seed = true, .seed_aligned = true }; }
+ const forms: xq.Forms = .{ .down_pair = true, .gu_one = true };
+ 
+ /// The bank geometry the EXL3 lane decodes for `geo`: mul1, K = 3 or 2 per layer, and with TURBOEXL3_DS41_FRAC on
+@@ -105,6 +116,10 @@ pub fn billOf(a: std.mem.Allocator, io: std.Io, dir: []const u8, geo: Geometry,
+     return billBank(&bank, budget);
+ }
+ 
++fn labFullDecode() bool {
++    return if (std.c.getenv("TURBOEXL3_DS41_LAB_FULL_DECODE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++}
++
+ fn billBank(bank: *const expert_bank.Bank, budget: Budget) !Bill {
+     var row: u64 = 0;
+     var record: u64 = 0;
+@@ -120,8 +135,8 @@ fn billBank(bank: *const expert_bank.Bank, budget: Budget) !Bill {
+     const release = expert_stream.phase_change_releases_wide_windows and expert_stream.transient_release_default;
+     var b: Bill = .{
+         .row_bytes = row,
+-        .prompt_windows = wide_depth * window,
+-        .decode_windows = if (release) window else wide_depth * window,
++        .prompt_windows = wideDepth() * window,
++        .decode_windows = if (release) window else wideDepth() * window,
+         .staging = expert_admission.lookaheadCharge(record, 2 * lookahead().budget, std.heap.pageSize()),
+         .rows = undefined,
+     };
+@@ -140,7 +155,19 @@ fn billBank(bank: *const expert_bank.Bank, budget: Budget) !Bill {
+             d = dn;
+         }
+     }
++    if (labFullDecode()) {
++        // Short-context laboratory case only. Keep the prompt budget unchanged.
++        // Admit no more than 8 GiB above the measured decode budget.
++        if (bank.layers.len != 40 or n != 384 or row != 291532800) return error.LabFullGeometry;
++        const extra = (n -| @min(@max(d, p), n)) * row;
++        if (extra > 8 * (1 << 30)) return error.LabFullBudget;
++        std.log.info("LAB_FULL_BUDGET decode slots {d} -> {d}, extra {d} bytes", .{ @min(@max(d, p), n), n, extra });
++        d = n;
++    }
+     b.rows = .{ .prompt = @intCast(@min(p, n)), .decode = @intCast(@min(@max(d, p), n)) };
++    if (std.c.getenv("TURBOEXL3_DS41_LAB_WIDE_DEPTH") != null)
++        std.log.info("LAB_PREFILL_WINDOWS depth={d} prompt_windows={d} decode_windows={d} staging={d} row_bytes={d} prompt_slots={d} decode_slots={d}", .{ wideDepth(), b.prompt_windows, b.decode_windows, b.staging, row, b.rows.prompt, b.rows.decode });
++
+     return b;
+ }
+ 
+@@ -164,6 +191,14 @@ pub const Source = struct {
+     bill: Bill,
+     phase: Phase = .prompt,
+     released: bool = false,
++    lab_stats: bool = false,
++    lab_collect: bool = false,
++    lab_prompt_counts: [40][384]u64 = @splat(@splat(0)),
++    lab_prompt_calls: [40]u64 = @splat(0),
++
++    lab_prev: expert_stream.Stats = .{},
++    lab_layer_hits: [40]u64 = @splat(0),
++    lab_layer_misses: [40]u64 = @splat(0),
+ 
+     /// JOINLESS's combine, built and compiled at the load.
+     jl: ?Combine = null,
+@@ -180,6 +215,13 @@ pub const Source = struct {
+         self.a = a;
+         self.phase = .prompt;
+         self.released = false;
++        self.lab_stats = if (std.c.getenv("TURBOEXL3_DS41_LAB_PHASE_STATS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        self.lab_collect = if (std.c.getenv("TURBOEXL3_DS41_LAB_COLLECT_PREFILL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        self.lab_prompt_counts = @splat(@splat(0));
++        self.lab_prompt_calls = @splat(0);
++        self.lab_prev = .{};
++        self.lab_layer_hits = @splat(0);
++        self.lab_layer_misses = @splat(0);
+         self.jl = null;
+         self.bank = try expert_bank.Bank.open(a, io, dir, implementedOf(geo), null);
+         errdefer self.bank.deinit();
+@@ -192,7 +234,13 @@ pub const Source = struct {
+         self.decode_rows = try a.alloc(u32, geo.n_layers);
+         errdefer a.free(self.decode_rows);
+         @memset(self.decode_rows, self.bill.rows.decode);
+-        self.splitDecodeRows();
++        const experimental_split = if (std.c.getenv("TURBOEXL3_DS41_LAB_USAGE_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        const prompt_split = if (std.c.getenv("TURBOEXL3_DS41_LAB_PROMPT_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        if (prompt_split) {
++            try self.splitPromptUsageRows(a, io, dir);
++        } else if (experimental_split) {
++            try self.splitUsageRows(a, io, dir);
++        } else if (!labFullDecode()) self.splitDecodeRows();
+         self.g = try G.init(a, s);
+         errdefer self.g.deinit();
+         self.set = try kernel_set.Set.init(a, .{ .device = .{ .stream = s } }, &diag);
+@@ -237,8 +285,8 @@ pub const Source = struct {
+             .slot_memory = .{ .mlx = s },
+             .lookahead = lookahead(),
+             .event = .{ .backend = .{ .metal = event.object }, .watchdog_ms = event_watchdog_ms },
+-            .wide_depth = wide_depth,
+-            .transient_rows = @as(u32, wide_depth) * sdk_ext.expert.policy.max_route_ids,
++            .wide_depth = wideDepth(),
++            .transient_rows = @as(u32, wideDepth()) * sdk_ext.expert.policy.max_route_ids,
+             .transient_release = expert_stream.phase_change_releases_wide_windows and expert_stream.transient_release_default,
+             // Decode's window 0 rows.
+             .decode_window_rows = dwin.window_rows,
+@@ -269,7 +317,7 @@ pub const Source = struct {
+             self.gates_t3 = try a.alloc(HookT3.Gate, gates.len);
+             errdefer a.free(self.gates_t3);
+             for (self.gates_t3, gates) |*o, gt| o.* = .{ .w = gt.w, .bias = gt.bias };
+-            self.hook = try HookT3.initWith(a, &self.g, &self.source, .{ .state = &self.t3_state, .stock = Math.init(self.q, geo) }, geo, .{ .gates = self.gates_t3, .event = event, .wide = wide, .banked = true, .hoist_first = true, .devroute = true });
++            self.hook = try HookT3.initWith(a, &self.g, &self.source, .{ .state = &self.t3_state, .stock = Math.init(self.q, geo) }, geo, .{ .gates = self.gates_t3, .event = event, .wide = wideOptions(), .banked = true, .hoist_first = true, .devroute = true });
+             errdefer self.hook.deinit();
+             // The banked decode's kernels compiled now, not at a request's first launch of each pair count (routed.zig
+             // `warm`).
+@@ -280,12 +328,136 @@ pub const Source = struct {
+         errdefer self.hook.deinit();
+         // The resident seed (the prompt rows still empty: nothing has routed).
+         try self.seedUsage(a, io, dir, @intCast(self.stream.layers.len), self.stream.bank.n_experts);
++        self.labPhaseStats(false);
+         return self;
+     }
+ 
+     /// the flat decode rows split across the layers at the flat bill's bytes or
+     /// fewer, each layer between its prompt rows and 256, where the split's curves fit the pack (one info line and flat
+     /// rows where they do not).
++    // LAB: mixed-route profile; keep the flat byte budget and the prompt floor.
++    // Lab: redistribute the same byte budget across layers, using the pack's
++    // existing mixed prompt/decode usage profile as a proxy for prompt hotness.
++    // Limit divergence to 24 slots below the flat baseline, and ensure every
++    // decode layer retains at least its own prompt slots.
++    fn splitPromptUsageRows(self: *Source, a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
++        const layers = self.bank.layers.len;
++        const experts: usize = self.bank.n_experts;
++        if (layers != 40 or experts != 384) return error.LabUsageGeometry;
++        const st: expert_usage.Settings = .{ .seed = .usage };
++        var d = try expert_usage.decide(a, io, &st, usage_mod.ps().setting.dirOr(dir), usage_arch, @intCast(layers), @intCast(experts));
++        if (d.profile == null) return error.LabUsageMissing;
++        const profile = &d.profile.?;
++        defer profile.deinit();
++        var sorted: [40][384]u64 = undefined;
++        var flat_hits: u64 = 0;
++        var total: u64 = 0;
++        for (0..layers) |li| {
++            const counts = profile.counts[li * experts ..][0..experts];
++            @memcpy(&sorted[li], counts);
++            std.sort.pdq(u64, &sorted[li], {}, comptime std.sort.desc(u64));
++            for (counts) |v| total += v;
++            for (sorted[li][0..self.bill.rows.prompt]) |v| flat_hits += v;
++        }
++        @memset(self.prompt_rows, @max(1, self.bill.rows.prompt -| 24));
++        const prompt_used = self.fillLabRows(self.prompt_rows, &sorted, self.bill.rows.prompt);
++        @memcpy(self.decode_rows, self.prompt_rows);
++        const decode_used = self.fillLabRows(self.decode_rows, &sorted, self.bill.rows.decode);
++        var hits: u64 = 0;
++        for (self.prompt_rows, 0..) |n, li| {
++            for (sorted[li][0..n]) |v| hits += v;
++        }
++        if (prompt_used > self.bill.row_bytes * self.bill.rows.prompt or decode_used > self.bill.row_bytes * self.bill.rows.decode) return error.LabUsageBudget;
++        if (hits < flat_hits) {
++            @memset(self.prompt_rows, self.bill.rows.prompt);
++            @memset(self.decode_rows, self.bill.rows.decode);
++            return;
++        }
++        std.log.info("LAB_PROMPT_SPLIT prompt={any} decode={any} bytes={d}/{d} decode_bytes={d}/{d} proxy_hits={d}/{d} total={d}", .{ self.prompt_rows, self.decode_rows, prompt_used, self.bill.row_bytes * self.bill.rows.prompt, decode_used, self.bill.row_bytes * self.bill.rows.decode, hits, flat_hits, total });
++    }
++
++    fn fillLabRows(self: *const Source, slots: []u32, sorted: *const [40][384]u64, flat: u32) u64 {
++        const budget = self.bill.row_bytes * flat;
++        var used: u64 = 0;
++        for (self.bank.layers, 0..) |layer, li| used += layer.logical_bytes * slots[li];
++        while (used < budget) {
++            var best: ?usize = null;
++            var gain: u64 = 0;
++            var cost: u64 = 1;
++            for (self.bank.layers, 0..) |layer, li| {
++                const n = slots[li];
++                const bytes = layer.logical_bytes;
++                if (n >= self.bank.n_experts or bytes == 0 or bytes > budget - used) continue;
++                const next = sorted[li][n];
++                if (best == null or @as(u128, next) * cost > @as(u128, gain) * bytes) {
++                    best = li;
++                    gain = next;
++                    cost = bytes;
++                }
++            }
++            const li = best orelse break;
++            slots[li] += 1;
++            used += cost;
++        }
++        return used;
++    }
++
++    fn splitUsageRows(self: *Source, a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
++        const layers = self.bank.layers.len;
++        const experts: usize = self.bank.n_experts;
++        if (layers != 40 or experts != 384) return error.LabUsageGeometry;
++        const st: expert_usage.Settings = .{ .seed = .usage };
++        var d = try expert_usage.decide(a, io, &st, usage_mod.ps().setting.dirOr(dir), usage_arch, @intCast(layers), @intCast(experts));
++        if (d.profile == null) return error.LabUsageMissing;
++        const profile = &d.profile.?;
++        defer profile.deinit();
++        var sorted: [40][384]u64 = undefined;
++        var total: u64 = 0;
++        var flat_hits: u64 = 0;
++        var budget: u64 = 0;
++        var used: u64 = 0;
++        for (self.bank.layers, 0..) |layer, li| {
++            const row = profile.counts[li * experts ..][0..experts];
++            @memcpy(&sorted[li], row);
++            std.sort.pdq(u64, &sorted[li], {}, comptime std.sort.desc(u64));
++            for (row) |v| total += v;
++            for (sorted[li][0..self.bill.rows.decode]) |v| flat_hits += v;
++            budget += layer.logical_bytes * self.bill.rows.decode;
++            used += layer.logical_bytes * self.prompt_rows[li];
++            self.decode_rows[li] = self.prompt_rows[li];
++        }
++        if (used > budget) return error.LabUsageBudget;
++        while (true) {
++            var best: ?usize = null;
++            var gain: u64 = 0;
++            var cost: u64 = 1;
++            for (self.bank.layers, 0..) |layer, li| {
++                const n = self.decode_rows[li];
++                const bytes = layer.logical_bytes;
++                if (n >= experts or bytes == 0 or bytes > budget - used) continue;
++                const next = sorted[li][n];
++                if (next == 0) continue;
++                if (best == null or @as(u128, next) * cost > @as(u128, gain) * bytes) {
++                    best = li;
++                    gain = next;
++                    cost = bytes;
++                }
++            }
++            const li = best orelse break;
++            self.decode_rows[li] += 1;
++            used += cost;
++        }
++        var hits: u64 = 0;
++        for (self.decode_rows, 0..) |n, li| {
++            for (sorted[li][0..n]) |v| hits += v;
++        }
++        if (hits < flat_hits) {
++            @memset(self.decode_rows, self.bill.rows.decode);
++            return;
++        }
++        std.log.info("streamed exl3 LAB usage split: {any}; used {d} / {d} bytes, offline hits {d} vs flat {d} / {d}", .{ self.decode_rows, used, budget, hits, flat_hits, total });
++    }
++
+     fn splitDecodeRows(self: *Source) void {
+         const dr = @import("../bank/decode_rows.zig");
+         const s = self.splitWith(dr) catch |e| {
+@@ -322,7 +494,57 @@ pub const Source = struct {
+         std.log.info("streamed exl3: {s}", .{expert_usage.seedLine(&buf, usage_arch, &d, seeded, records * (self.bill.row_bytes / layers), ms)});
+         std.log.info("streamed exl3: {d} seeded rows free until a route uses them: the prompt's read-ahead may take them", .{self.stream.freeSeed()});
+     }
++    // Collect actual routed expert IDs, not lookahead predictions. This path is
++    // deliberately disabled in measured runs because eval is a synchronization.
++    fn collectPrompt(self: *Source, layer: u32, ids: T) !void {
++        if (!self.lab_collect or self.phase != .prompt) return;
++        if (layer >= 40 or self.bank.n_experts != 384) return error.LabUsageGeometry;
++        if (mlx.mlx_array_eval(ids) != 0) return error.LabRouteEval;
++        const n = mlx.mlx_array_size(ids);
++        const data = mlx.mlx_array_data_int32(ids) orelse return error.LabRouteData;
++        for (data[0..n]) |e| {
++            if (e < 0 or e >= 384) return error.LabRouteId;
++            self.lab_prompt_counts[layer][@intCast(e)] += 1;
++        }
++        self.lab_prompt_calls[layer] += 1;
++    }
++    fn emitPromptUsage(self: *Source) void {
++        if (!self.lab_collect or self.phase != .prompt) return;
++        for (0..40) |li| {
++            if (self.lab_prompt_calls[li] == 0) continue;
++            std.log.info("LAB_PROMPT_USAGE layer={d} calls={d} counts={any}", .{ li, self.lab_prompt_calls[li], self.lab_prompt_counts[li] });
++            self.lab_prompt_counts[li] = @splat(0);
++            self.lab_prompt_calls[li] = 0;
++        }
++    }
++
++    // Snapshot actual stream counters between phase changes.
++    fn labPhaseStats(self: *Source, emit: bool) void {
++        if (!self.lab_stats or self.bank.layers.len != 40) return;
++        const now = self.source.stats();
++        var hits: [40]u64 = undefined;
++        var misses: [40]u64 = undefined;
++        for (0..40) |li| {
++            const c = self.stream.layerCounts(@intCast(li));
++            hits[li] = c.hits -| self.lab_layer_hits[li];
++            misses[li] = c.misses -| self.lab_layer_misses[li];
++            self.lab_layer_hits[li] = c.hits;
++            self.lab_layer_misses[li] = c.misses;
++        }
++        if (emit) {
++            std.log.info("LAB_RESIDENT {s} loaded={d} total={d}", .{ @tagName(self.phase), self.stream.residentCount(), self.bank.layers.len * self.bank.n_experts });
++            std.log.info("LAB_PHASE {s} routes={d} hits={d} misses={d} expert_bytes={d} spec_bytes={d} read_wait_ns={d} layer_hits={any} layer_misses={any}", .{
++                @tagName(self.phase),                                         now.route_calls -| self.lab_prev.route_calls,             now.expert_cache_hits -| self.lab_prev.expert_cache_hits,
++                now.expert_cache_misses -| self.lab_prev.expert_cache_misses, now.expert_bytes_read -| self.lab_prev.expert_bytes_read, now.spec_bytes -| self.lab_prev.spec_bytes,
++                now.read_wait_ns -| self.lab_prev.read_wait_ns,               hits,                                                     misses,
++            });
++        }
++        self.lab_prev = now;
++    }
++
+     pub fn deinit(self: *Source) void {
++        self.emitPromptUsage();
++        self.labPhaseStats(true);
+         _ = mlx.mlx_synchronize(self.g.s);
+         scratch_waves.releaseAll();
+         // The bank pool: the regions' references to the pool's arrays, before the stream frees the pool.
+@@ -352,6 +574,7 @@ pub const Source = struct {
+         const g = &self.g;
+         defer g.reset();
+         const ids = if (g.dtypeOf(idx) == .int32) idx else try g.astype(idx, .int32);
++        try self.collectPrompt(layer, ids);
+         self.t3_state.n = 0;
+         // The scratch waves: a wide prompt call's waves may take the regions.
+         const arena = self.scratchBegin(ids);
+@@ -371,6 +594,7 @@ pub const Source = struct {
+         const g = &self.g;
+         defer g.reset();
+         const ids = if (g.dtypeOf(idx) == .int32) idx else try g.astype(idx, .int32);
++        try self.collectPrompt(layer, ids);
+         self.t3_state.n = 0;
+         const w = if (g.dtypeOf(wts) == .float32) wts else try g.astype(wts, .float32);
+         {
+@@ -421,6 +645,7 @@ pub const Source = struct {
+         const g = &self.g;
+         defer g.reset();
+         const ids = if (g.dtypeOf(idx) == .int32) idx else try g.astype(idx, .int32);
++        try self.collectPrompt(layer, ids);
+         self.t3_state.n = 0;
+         const arena = self.scratchBegin(ids);
+         defer if (arena) scratch_waves.callEnd();
+@@ -472,6 +697,8 @@ pub const Source = struct {
+         {
+             const h = &self.hook;
+             try h.flush();
++            self.emitPromptUsage();
++        self.labPhaseStats(true);
+             switch (p) {
+                 .decode => {
+                     // The PARTS route is the prompt's: decode's reads (the grow's fills, its misses) stage and copy.
+@@ -490,6 +717,33 @@ pub const Source = struct {
+                     decode_stop.enterDecode();
+                     // The prompt command-buffer split: MLX's own split back for decode (the prompt's work done above).
+                     buffer_mb.enterDecode();
++                    if (labFullDecode()) {
++                        // Use the stream's demand-read route to materialize every expert.
++                        // Start counters for inference only after the warm fill is complete.
++                        const expected: u64 = self.bank.layers.len * self.bank.n_experts;
++                        if (self.stream.residentCount() < expected) {
++                            std.log.info("LAB_FULL_FILL start loaded={d} total={d}", .{ self.stream.residentCount(), expected });
++                            for (0..2) |_| {
++                                for (0..self.bank.layers.len) |li| {
++                                    var ids: [6]u16 = undefined;
++                                    var e: u16 = 0;
++                                    while (e < self.bank.n_experts) {
++                                        const count = @min(@as(u16, ids.len), self.bank.n_experts - e);
++                                        for (ids[0..count], 0..) |*id, j| id.* = e + @as(u16, @intCast(j));
++                                        const r = try self.stream.serve(@intCast(li), ids[0..count]);
++                                        self.stream.release(r);
++                                        try self.stream.flush();
++                                        e += count;
++                                    }
++                                }
++                                if (self.stream.residentCount() == expected) break;
++                            }
++                            _ = mlx.mlx_synchronize(self.g.s);
++                            self.g.clearCache();
++                        }
++                        std.log.info("LAB_FULL_FILL complete loaded={d} total={d}", .{ self.stream.residentCount(), expected });
++                        if (self.stream.residentCount() != expected) return error.LabFullNotResident;
++                    }
+                 },
+                 .prompt => {
+                     // The decode stop: the prompt's cache cap back before decode's rows go.
+@@ -513,6 +767,7 @@ pub const Source = struct {
+             }
+         }
+         self.phase = p;
++        self.labPhaseStats(false);
+     }
+ 
+     /// After the eval that consumed the forward's calls.

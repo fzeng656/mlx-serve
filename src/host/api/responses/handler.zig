@@ -107,6 +107,7 @@ const emitResponsesMessageStart = @import("envelope.zig").emitResponsesMessageSt
 const emitResponsesMessageDelta = @import("envelope.zig").emitResponsesMessageDelta;
 const emitResponsesMessageEnd = @import("envelope.zig").emitResponsesMessageEnd;
 const emitResponsesMessageEvents = @import("envelope.zig").emitResponsesMessageEvents;
+const emitResponsesCommentaryEvents = @import("envelope.zig").emitResponsesCommentaryEvents;
 const storeResponse = @import("envelope.zig").storeResponse;
 
 /// Pull the value of the first `"id":"resp_..."` field out of a JSON
@@ -1258,6 +1259,7 @@ fn handleResponsesInner(
             return;
         }
 
+        log.info("[agent-stop-stream] response={s} prompt={d} output={d} engine_reason={s} detail={s} stop_sequence={} mode={s}\n", .{ resp_id, ts.prompt_tokens, ts.completion_tokens, ts.finish_reason, ts.finish_details orelse "none", stopped, @tagName(stream_mode) });
         result = ts.generationResult(
             try raw_buf.toOwnedSlice(allocator),
             try token_ids_buf.toOwnedSlice(allocator),
@@ -1285,9 +1287,11 @@ fn handleResponsesInner(
     // ── apply stop sequences ──
     var final_text: []const u8 = result.text;
     var finish_reason = result.finish_reason;
+    var diag_stop_cut = false;
     const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     if (answerStopCut(result.text, result.text.len, stop_sequences.items, opens_think and !constrained_proto)) |cut| {
+        diag_stop_cut = true;
         final_text = result.text[0..cut.index];
         finish_reason = "stop";
     }
@@ -1361,6 +1365,13 @@ fn handleResponsesInner(
         output_index += 1;
     };
 
+    // In tool-active DSML, wait for the canonical reasoning split and tool
+    // validation. Never forward raw decoder tokens or tool arguments as prose.
+    // Other tool formats and ordinary final answers keep their old behavior.
+    const tool_preamble = if (active_has_tools and !constrained_proto and tool_calls != null)
+        dsmlVisiblePreamble(chat_mod.splitThinkBlockKeepingMarkup(final_text, true, opens_think).content, visible_text)
+    else
+        "";
     if (tool_calls) |tcs| if (tcs.len > 0) {
         for (tcs) |tc| {
             if (!responsesToolExists(root.get("tools"), tc.name, &namespace_aliases)) {
@@ -1370,6 +1381,17 @@ fn handleResponsesInner(
             if (!isJsonObjectString(allocator, tc.arguments)) {
                 log.warn("[responses] dropping tool call with non-object arguments: {s}\n", .{tc.name});
                 continue;
+            }
+            // Reserve the message's index once, immediately before the first
+            // accepted tool. Do not create a preamble for rejected calls.
+            if (emitted_tool_calls.items.len == 0 and tool_preamble.len > 0) {
+                const mid = try responses_mod.makeId(stream.io, allocator, "msg");
+                defer allocator.free(mid);
+                if (emitted > 0) try out_buf.append(allocator, ',');
+                try responses_mod.appendOutputTextMessageWithPhase(allocator, &out_buf, mid, tool_preamble, true);
+                if (is_stream) try emitResponsesCommentaryEvents(allocator, stream, seq_num, output_index, mid, tool_preamble);
+                emitted += 1;
+                output_index += 1;
             }
             // Split an expanded namespace wire name back into (namespace, name)
             // so the client resolves the call by its declared namespace.
@@ -1396,6 +1418,8 @@ fn handleResponsesInner(
     };
 
     const has_tool_calls = emitted_tool_calls.items.len > 0;
+    const diag_tail = result.token_ids[result.token_ids.len -| 16 ..];
+    log.info("[agent-stop-api] response={s} prompt={d} output={d} engine_reason={s} finish={s} detail={s} stop_cut={} tools_available={} parse_allowed={} parsed={d} emitted={d} dsml_marker={} raw_bytes={d} visible_bytes={d} tail_ids={any}\n", .{ resp_id, result.prompt_tokens, result.completion_tokens, result.finish_reason, finish_reason, result.finish_details orelse "none", diag_stop_cut, active_has_tools, shouldParseToolCalls(result.finish_details), if (tool_calls) |tcs| tcs.len else 0, emitted_tool_calls.items.len, std.mem.indexOf(u8, result.text, "｜DSML｜") != null, result.text.len, visible_text.len, diag_tail });
     if (!has_tool_calls) {
         if (emitted > 0) try out_buf.append(allocator, ',');
         if (is_stream and streamed_message_started) {
@@ -1481,6 +1505,18 @@ fn handleResponsesInner(
     } else {
         try sendResponse(stream, "200 OK", "application/json", envelope);
     }
+}
+
+// Use only an already-split, cleaned visible prefix and require a DSML
+// opener in the visible channel, not merely somewhere inside reasoning.
+fn dsmlVisiblePreamble(raw_visible: []const u8, clean_visible: []const u8) []const u8 {
+    const wrapper = std.mem.indexOf(u8, raw_visible, "<｜DSML｜") orelse return "";
+    const prefix = std.mem.trim(u8, raw_visible[0..wrapper], " \t\r\n");
+    const clean = std.mem.trim(u8, clean_visible, " \t\r\n");
+    // The parser recognizes additional protocol markers; any mismatch is
+    // cause to withhold the commentary rather than leak protocol data.
+    if (!std.mem.eql(u8, prefix, clean)) return "";
+    return clean;
 }
 
 /// The `response.completed` SSE payload. A non-empty `timings` object (the

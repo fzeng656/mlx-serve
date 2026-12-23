@@ -21,6 +21,19 @@ const kv_quant_mod = @import("../blocks/attention/kv_quant.zig");
 const mtp_acceptance_mod = @import("../spec/mtp_acceptance.zig");
 const weights_load = @import("../weights/load.zig");
 
+fn labDsv41HostPrefillMax(raw: []const u8) u32 {
+    if (std.mem.eql(u8, raw, "16384")) return 16384;
+    if (std.mem.eql(u8, raw, "12288")) return 12288;
+    return 8192;
+}
+
+test "dsv41 host lab keeps base fallback and allows no width above 16K" {
+    try std.testing.expectEqual(@as(u32, 8192), labDsv41HostPrefillMax(""));
+    try std.testing.expectEqual(@as(u32, 8192), labDsv41HostPrefillMax("32768"));
+    try std.testing.expectEqual(@as(u32, 12288), labDsv41HostPrefillMax("12288"));
+    try std.testing.expectEqual(@as(u32, 16384), labDsv41HostPrefillMax("16384"));
+}
+
 pub const HiddenAct = @import("../blocks/mlp/activations.zig").HiddenAct;
 
 /// Upper bound on a vision tower's per-layer type table (muse ships 50).
@@ -1007,7 +1020,12 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
-        return if (self.isDsv41()) 8192 else 0;
+        if (!self.isDsv41()) return 0;
+        // Isolated host-chunk experiment only. Keep the deployed 8192 on every
+        // launch without the explicit lab pair. Admission still sees this same cap.
+        const host_chunks = env.byName("LAB_DSV41_HOST_CHUNKS") orelse return 8192;
+        if (!std.mem.eql(u8, std.mem.span(host_chunks), "1")) return 8192;
+        return labDsv41HostPrefillMax(if (env.byName("LAB_DSV41_HOST_PREFILL_MAX")) |v| std.mem.span(v) else "");
     }
 
     /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included.
